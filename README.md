@@ -20,6 +20,85 @@ A stream counts as a game when any of these is true:
 
 Chat is checked first, so Discord is never taken for a game. While no game is playing, the game sink follows the catch-all volume, so the next game starts at the level everything else was at.
 
+## Setup on NixOS
+
+Everything needed, in order. The modules need `inputs` and `pkgs` in their arguments, and the Home Manager one also needs `lib`.
+
+**1. `flake.nix`, inside `inputs`:**
+
+```nix
+game-chat-mix = {
+  url = "github:Yordle115/game-chat-mix";
+  inputs.nixpkgs.follows = "nixpkgs";
+};
+```
+
+**2. A NixOS module.** This installs the keybind helper and stops WirePlumber from restoring old volumes (see [WirePlumber volume restore](#wireplumber-volume-restore)):
+
+```nix
+services.pipewire.pulse.enable = true;
+
+environment.systemPackages = [
+  inputs.game-chat-mix.packages.${pkgs.stdenv.hostPlatform.system}.gamechat_balance
+];
+
+services.pipewire.wireplumber.extraConfig."99-gamechat-no-volume-restore" = {
+  "stream.rules" = [
+    {
+      matches = [
+        { "node.name" = "discord_sink"; }
+        { "node.name" = "catchall_sink"; }
+        { "node.name" = "game_sink"; }
+      ];
+      actions.update-props."state.restore-props" = false;
+    }
+  ];
+};
+```
+
+**3. A Home Manager module.** This runs the daemon with your graphical session. Add settings such as `"GAME_EXTRA=retroarch"` to `Environment`:
+
+```nix
+systemd.user.services.gamechat-mix = {
+  Unit = {
+    Description = "Sorts audio into Discord, game and everything else";
+    PartOf = [ "graphical-session.target" ];
+    Wants = [ "pipewire-pulse.service" ];
+    After = [ "pipewire-pulse.service" ];
+  };
+
+  Service = {
+    Type = "simple";
+    ExecStart = lib.getExe inputs.game-chat-mix.packages.${pkgs.stdenv.hostPlatform.system}.gamechat_mix;
+    Environment = [ "GAMECHAT_WAIT_FOR_LOCK=1" ];
+    Restart = "on-failure";
+    RestartSec = 5;
+  };
+
+  Install.WantedBy = [ "graphical-session.target" ];
+};
+```
+
+**4. Keybinds.** Bind `gamechat_balance game`, `gamechat_balance chat` and, if you want it, `gamechat_balance reset` in your compositor. For Umbriel, add these under the `[keybinds]` table you already have. Super plus the volume knob or keys then moves the balance, and the knob on its own stays normal volume:
+
+```toml
+"Mod+XF86AudioRaiseVolume" = "spawn gamechat_balance game"
+"Mod+XF86AudioLowerVolume" = "spawn gamechat_balance chat"
+```
+
+**5. Rebuild and check:**
+
+1. If you made new files, `git add` them first, or the flake will not see them.
+2. Rebuild, then log out and back in.
+3. `systemctl --user status gamechat-mix` should say active.
+4. Play something with Discord open and run `gamechat_balance chat` a few times. Discord should get louder and the rest quieter.
+
+Everything sounds quieter at first, because all three outputs start at 50%. Turn your main volume up to make up for it.
+
+If a game lands on the wrong side, `pactl list sink-inputs` shows how it names itself. Put that name in `GAME_EXTRA`, in lower case.
+
+## About
+
 Two bash scripts that implement the "Game-Chat-Mix" dial found on many gaming headsets, on top of PipeWire / PipeWire-Pulse.
 
 > **AI Disclaimer**: The current implementation of both scripts, the Nix packaging and this README were written with AI assistance (Anthropic's Claude), and so were the changes in this fork. The fork's game detection was tested in a headless PipeWire session with stand-in streams, not with a real game. Every change was verified against a live PipeWire session, but these scripts load and unload PulseAudio modules and change sink volumes on your machine. Read them before you run them, and see the licence for the absence of any warranty.
@@ -68,23 +147,7 @@ sinks, which disables both the save and the restore (WirePlumber gates them
 on the same flag). Note the flag cannot be set through `sink_properties` —
 `module-remap-sink` drops unknown keys — so it has to be a WirePlumber rule.
 
-`standalone/install.sh` installs the file. With Nix, express the same rule
-declaratively:
-
-```nix
-services.pipewire.wireplumber.extraConfig."99-gamechat-no-volume-restore" = {
-  "stream.rules" = [
-    {
-      matches = [
-        { "node.name" = "discord_sink"; }
-        { "node.name" = "catchall_sink"; }
-        { "node.name" = "game_sink"; }
-      ];
-      actions.update-props."state.restore-props" = false;
-    }
-  ];
-};
-```
+`standalone/install.sh` installs the file. With Nix, step 2 of [Setup on NixOS](#setup-on-nixos) expresses the same rule.
 
 Stale entries already in `stream-properties` are harmless — with the rule in
 place they are never read again.
@@ -151,63 +214,11 @@ plugin. The widget and its keybinds still work.
 
 ### Nix flake
 
-Add the input:
-
-```nix
-{
-  inputs.game-chat-mix = {
-    url = "github:Yordle115/game-chat-mix";
-    inputs.nixpkgs.follows = "nixpkgs";
-  };
-}
-```
+Follow [Setup on NixOS](#setup-on-nixos).
 
 The flake exposes `packages.<system>.gamechat_mix` (the daemon, also `default`), `packages.<system>.gamechat_balance` (the keybind helper) and `packages.<system>.dms_plugin`, a DankMaterialShell plugin whose closure carries the daemon.
 
-NixOS module — install the helper and enable PipeWire-Pulse:
-
-```nix
-{ inputs, pkgs, ... }:
-{
-  services.pipewire.pulse.enable = true;
-
-  environment.systemPackages = [
-    inputs.game-chat-mix.packages.${pkgs.stdenv.hostPlatform.system}.gamechat_balance
-  ];
-}
-```
-
-Home Manager — run the daemon for the graphical session:
-
-```nix
-{ inputs, lib, pkgs, ... }:
-{
-  systemd.user.services.gamechat-mix = {
-    Unit = {
-      Description = "Dynamically sorts audio streams into sinks to independently manage volume";
-      PartOf = [ "graphical-session.target" ];
-      Wants = [ "pipewire-pulse.service" ];
-      After = [ "pipewire-pulse.service" ];
-    };
-
-    Service = {
-      Type = "simple";
-      ExecStart = lib.getExe inputs.game-chat-mix.packages.${pkgs.stdenv.hostPlatform.system}.gamechat_mix;
-      Environment = [ "GAMECHAT_WAIT_FOR_LOCK=1" ];
-      Restart = "on-failure";
-      RestartSec = 5;
-    };
-
-    Install = {
-      WantedBy = [ "graphical-session.target" ];
-    };
-  };
-}
-```
-
-Then bind `gamechat_balance game`, `gamechat_balance chat` and `gamechat_balance reset` to hotkeys in your compositor or desktop environment.
-
-Without a flake, `nix run github:Yordle115/game-chat-mix` starts the daemon and `nix run github:Yordle115/game-chat-mix#gamechat_balance -- chat` shifts the balance.
+To try it without installing, `nix run github:Yordle115/game-chat-mix` starts the daemon and `nix run github:Yordle115/game-chat-mix#gamechat_balance -- chat` shifts the balance.
 
 ### Standalone
 
