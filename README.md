@@ -1,23 +1,41 @@
 # Game-Chat-Mix
 
-[![CI](https://github.com/Shochraos/game-chat-mix/actions/workflows/ci.yml/badge.svg)](https://github.com/Shochraos/game-chat-mix/actions/workflows/ci.yml)
+A fork of [Shochraos/game-chat-mix](https://github.com/Shochraos/game-chat-mix) that also recognises games.
+
+## What this fork changes
+
+The original balances Discord against everything else. This fork adds a third sink for games:
+
+| | What the knob or keybinds balance | Everything else |
+| --- | --- | --- |
+| **A game is playing** | Discord against the game | keeps its volume |
+| **No game is playing** | Discord against everything else, like the original | – |
+
+A stream counts as a game when any of these is true:
+
+- **Steam started it.** Steam sets `SteamAppId` or `SteamGameId` for every game it launches, native or Proton, and the daemon looks for them in the environment of the stream's process. `GAME_STEAM=0` turns this off.
+- **It runs through Wine or Proton**, from any launcher, or is named after an `.exe`. This is the default `GAME_MATCH`.
+- **It is Minecraft or osu!**, from any launcher. Minecraft's Java edition shows up as plain `java`, so the daemon recognises it by its command line. `GAME_MINECRAFT=0` turns that off.
+- **You listed it.** Put lower-case names in `GAME_EXTRA`, separated by `|`, for example `GAME_EXTRA='retroarch|dolphin-emu'`.
+
+Chat is checked first, so Discord is never taken for a game. While no game is playing, the game sink follows the catch-all volume, so the next game starts at the level everything else was at.
 
 Two bash scripts that implement the "Game-Chat-Mix" dial found on many gaming headsets, on top of PipeWire / PipeWire-Pulse.
 
-> **AI Disclaimer**: The current implementation of both scripts, the Nix packaging and this README were written with AI assistance (Anthropic's Claude). Every change was verified against a live PipeWire session, but these scripts load and unload PulseAudio modules and change sink volumes on your machine. Read them before you run them, and see the licence for the absence of any warranty.
+> **AI Disclaimer**: The current implementation of both scripts, the Nix packaging and this README were written with AI assistance (Anthropic's Claude), and so were the changes in this fork. The fork's game detection was tested in a headless PipeWire session with stand-in streams, not with a real game. Every change was verified against a live PipeWire session, but these scripts load and unload PulseAudio modules and change sink volumes on your machine. Read them before you run them, and see the licence for the absence of any warranty.
 
-`gamechat_mix.sh` runs as a daemon. It creates two `module-remap-sink` sinks on top of your hardware output — one for the chat application, one for everything else — and continuously moves newly appearing streams into the catch-all sink. `gamechat_balance.sh` then shifts volume between the two sinks in fixed steps, so a single keybind pair moves the balance between game and voice audio without touching either application.
+`gamechat_mix.sh` runs as a daemon. It creates three `module-remap-sink` sinks on top of your hardware output — one for the chat application, one for games, one for everything else — and continuously moves newly appearing streams into the right one. `gamechat_balance.sh` then shifts volume between chat and the game (or chat and everything else) in fixed steps, so a single keybind pair moves the balance between game and voice audio without touching either application.
 
 ## How it works
 
-- Both sinks are remaps of the same hardware sink, so they share one physical output.
+- All three sinks are remaps of the same hardware sink, so they share one physical output.
 - The master sink is resolved at runtime from `pactl get-default-sink`, and the daemon re-syncs whenever the PulseAudio server changes or a sink appears or disappears (device hotplug, default-sink switch). It never stacks a remap on top of one of its own remaps.
-- Everything except the chat client's own streams is moved to the catch-all sink; the chat client is pointed at the chat sink once, inside the client itself.
-- Both sinks start at 50% so there is headroom in both directions. A sink is only rebuilt when its master changes, and its volume is carried over when that happens. Unplugging a DAC does not throw away your balance, and restarting the daemon does not touch it.
+- Chat streams are moved to the chat sink, games to the game sink and everything else to the catch-all sink.
+- All sinks start at 50% so there is headroom in both directions. A sink is only rebuilt when its master changes, and its volume is carried over when that happens. Unplugging a DAC does not throw away your balance, and restarting the daemon does not touch it.
 - The daemon is self-healing: it waits with exponential backoff instead of exiting when no usable master sink exists yet, reconnects on its own if the `pactl` event stream ends, and recreates the sinks if something unloads them.
 - Bursts of events are coalesced, so a game opening a dozen streams at once costs one routing pass rather than a dozen.
 - Only one daemon routes audio at a time. A second copy started by hand exits cleanly. The bundled supervisors wait for the lock, so one can take over when the current owner stops.
-- **WirePlumber must be told not to restore the two sinks' volumes**, or it overrides the 50% start. See "WirePlumber volume restore" below; every installation method ships the opt-out.
+- **WirePlumber must be told not to restore the sinks' volumes**, or it overrides the 50% start. See "WirePlumber volume restore" below; every installation method ships the opt-out.
 
 ## Tests
 
@@ -35,7 +53,7 @@ nix develop -c bats tests/
 ## WirePlumber volume restore
 
 WirePlumber persists and restores the volume of any `Audio/*` node that has no
-device routes, which includes both remap sinks. Its state is keyed on
+device routes, which includes the remap sinks. Its state is keyed on
 `media.name`, and `module-remap-sink` derives that from the description — so the
 sinks are stored as `Audio/Sink:media.name:Discord\sinput` and
 `All\sinput` in `~/.local/state/wireplumber/stream-properties`.
@@ -46,7 +64,7 @@ and wins the race. The daemon already carries volumes across a master change by
 itself, so WirePlumber's copy is redundant as well as harmful.
 
 `wireplumber/99-gamechat-no-volume-restore.conf` turns it off for exactly these
-two sinks, which disables both the save and the restore (WirePlumber gates them
+sinks, which disables both the save and the restore (WirePlumber gates them
 on the same flag). Note the flag cannot be set through `sink_properties` —
 `module-remap-sink` drops unknown keys — so it has to be a WirePlumber rule.
 
@@ -60,6 +78,7 @@ services.pipewire.wireplumber.extraConfig."99-gamechat-no-volume-restore" = {
       matches = [
         { "node.name" = "discord_sink"; }
         { "node.name" = "catchall_sink"; }
+        { "node.name" = "game_sink"; }
       ];
       actions.update-props."state.restore-props" = false;
     }
@@ -80,10 +99,16 @@ Everything is an environment variable; there is nothing to edit in the scripts.
 | --- | --- | --- |
 | `DISCORD_SINK` | `discord_sink` | Name of the chat sink |
 | `CATCHALL_SINK` | `catchall_sink` | Name of the sink all other audio is moved to |
+| `GAME_SINK` | `game_sink` | Name of the sink games are moved to |
 | `DISCORD_DESC` | `Discord` | Description the chat sink shows in mixers |
 | `CATCHALL_DESC` | `All Other Audio` | Description the catch-all sink shows in mixers |
+| `GAME_DESC` | `Game` | Description the game sink shows in mixers |
 | `HW_SINK` | auto-detected | Master sink to remap. Set this to pin a specific output. |
 | `CHAT_MATCH` | `discord\|webrtc` | Lower-case extended regex; a stream whose application, client, binary or node name matches goes to the chat sink |
+| `GAME_MATCH` | `[.]exe([\|]\|$)\|(^\|[\|])wine(64)?(-preloader)?([\|]\|$)\|osu!\|mcpelauncher` | Same kind of regex for games; matched against `application\|client\|binary\|node`. Empty matches nothing. |
+| `GAME_EXTRA` | empty | More lower-case names or regexes that count as games, on top of `GAME_MATCH` |
+| `GAME_STEAM` | `1` | Set to `0` to stop treating everything Steam launches as a game |
+| `GAME_MINECRAFT` | `1` | Set to `0` to stop recognising Minecraft's Java edition by its command line |
 | `INITIAL_VOLUME` | `50` | Percentage a newly created sink starts at |
 | `EVENT_DEBOUNCE` | `0.05` | Seconds to keep collecting events before acting on a burst |
 | `RETRY_DELAY` | `1` | Seconds before the first retry; doubles on repeated failure |
@@ -97,10 +122,11 @@ Everything is an environment variable; there is nothing to edit in the scripts.
 | --- | --- | --- |
 | `DISCORD_SINK` | `discord_sink` | Name of the chat sink |
 | `CATCHALL_SINK` | `catchall_sink` | Name of the sink all other audio is moved to |
+| `GAME_SINK` | `game_sink` | Name of the game sink. If it does not exist, the script balances chat against everything else. |
 | `STEP` | `2` | Percentage points moved per invocation |
-| `RESET_VOLUME` | `50` | Percentage both sinks are set to by `reset` |
+| `RESET_VOLUME` | `50` | Percentage all sinks are set to by `reset` |
 
-The two scripts share `DISCORD_SINK` and `CATCHALL_SINK`, so the daemon and the
+The two scripts share `DISCORD_SINK`, `CATCHALL_SINK` and `GAME_SINK`, so the daemon and the
 keybinds cannot end up pointing at different sinks. Both reject an invalid value
 with a message instead of misbehaving.
 
@@ -130,7 +156,7 @@ Add the input:
 ```nix
 {
   inputs.game-chat-mix = {
-    url = "github:Shochraos/game-chat-mix";
+    url = "github:Yordle115/game-chat-mix";
     inputs.nixpkgs.follows = "nixpkgs";
   };
 }
@@ -181,7 +207,7 @@ Home Manager — run the daemon for the graphical session:
 
 Then bind `gamechat_balance game`, `gamechat_balance chat` and `gamechat_balance reset` to hotkeys in your compositor or desktop environment.
 
-Without a flake, `nix run github:Shochraos/game-chat-mix` starts the daemon and `nix run github:Shochraos/game-chat-mix#gamechat_balance -- chat` shifts the balance.
+Without a flake, `nix run github:Yordle115/game-chat-mix` starts the daemon and `nix run github:Yordle115/game-chat-mix#gamechat_balance -- chat` shifts the balance.
 
 ### Standalone
 
@@ -189,7 +215,7 @@ Requirements: `bash`, PipeWire with PipeWire-Pulse running (`pactl`), `gawk`,
 `coreutils`, `util-linux`.
 
 ```bash
-git clone https://github.com/Shochraos/game-chat-mix.git
+git clone https://github.com/Yordle115/game-chat-mix.git
 cd game-chat-mix
 ./standalone/install.sh
 ```
@@ -227,14 +253,15 @@ nix/          flake package definitions
 standalone/   systemd user unit + installer for a non-Nix machine
 ```
 
-- `dms/gamechat_mix.sh`: creates the two remap sinks on the current hardware sink and keeps routing new streams into the catch-all sink. Single-instance, guarded by `flock`.
-- `dms/gamechat_balance.sh`: takes `game`, `chat` or `reset` and moves the volume balance between the two sinks by `STEP` percentage points per invocation, clamped to 0–100%.
+- `dms/gamechat_mix.sh`: creates the three remap sinks on the current hardware sink and keeps routing new streams into the right one. Single-instance, guarded by `flock`.
+- `dms/gamechat_balance.sh`: takes `game`, `chat` or `reset` and moves the volume balance between chat and the game, or chat and everything else, by `STEP` percentage points per invocation, clamped to 0–100%.
 
 ## Limitations
 
+- The DankMaterialShell widget is unchanged from the original: its slider only shows and moves chat against everything else, so it does not control the game sink.
+- Anything run through Wine counts as a game, launchers included. In-game voice chat is part of the game's own stream.
 - Only Discord and WebRTC are recognised as chat applications out of the box; widen `CHAT_MATCH` to add more. The filter matches application, client, binary and node names.
-- The chat client's output device still has to be selected manually inside the client.
-- Both sinks sit at 50% by default so the balance has headroom in both directions, which costs a little absolute volume.
+- All sinks sit at 50% by default so the balance has headroom in both directions, which costs a little absolute volume.
 
 ## Development
 

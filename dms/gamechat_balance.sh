@@ -5,6 +5,7 @@ export LC_ALL=C
 
 DISCORD_SINK="${DISCORD_SINK:-discord_sink}"
 CATCHALL_SINK="${CATCHALL_SINK:-catchall_sink}"
+GAME_SINK="${GAME_SINK:-game_sink}"
 STEP="${STEP:-2}"
 RESET_VOLUME="${RESET_VOLUME:-50}"
 
@@ -50,6 +51,18 @@ sink_volume_percent() {
   printf '%s' "$percent"
 }
 
+sink_index() {
+  pactl list short sinks 2>/dev/null | awk -F'\t' -v want="$1" '
+      $2 == want && $1 ~ /^[0-9]+$/ { print $1; found = 1; exit }
+      END { exit !found }'
+}
+
+sink_has_streams() {
+  pactl list short sink-inputs 2>/dev/null | awk -F'\t' -v want="$1" '
+      $2 == want { found = 1; exit }
+      END { exit !found }'
+}
+
 shifted_volume() {
   local target=$((10#$1 + $2))
   if ((target < 0)); then
@@ -64,9 +77,28 @@ set_balance() {
   local chat_target="$1" game_target="$2"
   pactl set-sink-volume "$DISCORD_SINK" "${chat_target}%" >/dev/null 2>&1 ||
     die "cannot set the volume of sink '${DISCORD_SINK}'; is gamechat_mix running?"
-  if ! pactl set-sink-volume "$CATCHALL_SINK" "${game_target}%" >/dev/null 2>&1; then
-    log "partial update: set '${DISCORD_SINK}' to ${chat_target}%, but could not set '${CATCHALL_SINK}' to ${game_target}%"
+  if ! pactl set-sink-volume "$other_sink" "${game_target}%" >/dev/null 2>&1; then
+    log "partial update: set '${DISCORD_SINK}' to ${chat_target}%, but could not set '${other_sink}' to ${game_target}%"
     exit 2
+  fi
+  [[ -n $follow_sink ]] || return 0
+  pactl set-sink-volume "$follow_sink" "${game_target}%" >/dev/null 2>&1 ||
+    log "could not set '${follow_sink}' to ${game_target}% along with '${other_sink}'"
+}
+
+# While a game is playing, chat is balanced against the game alone and everything
+# else keeps its volume. Otherwise chat is balanced against everything else, and
+# the idle game sink follows so that the next game starts at the same level.
+# Without a game sink (the original two-sink daemon) this is the plain behaviour.
+pick_other_sink() {
+  other_sink=$CATCHALL_SINK
+  follow_sink=""
+  local game_index
+  game_index=$(sink_index "$GAME_SINK") || return 0
+  if [[ $1 != reset ]] && sink_has_streams "$game_index"; then
+    other_sink=$GAME_SINK
+  else
+    follow_sink=$GAME_SINK
   fi
 }
 
@@ -81,8 +113,9 @@ chat | game | reset) ;;
 esac
 
 acquire_lock
+pick_other_sink "$1"
 chat_volume=$(sink_volume_percent "$DISCORD_SINK")
-game_volume=$(sink_volume_percent "$CATCHALL_SINK")
+game_volume=$(sink_volume_percent "$other_sink")
 
 case "$1" in
 chat) set_balance "$(shifted_volume "$chat_volume" "$STEP")" "$(shifted_volume "$game_volume" "-$STEP")" ;;

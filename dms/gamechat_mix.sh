@@ -5,10 +5,16 @@ export LC_ALL=C
 
 DISCORD_SINK="${DISCORD_SINK:-discord_sink}"
 CATCHALL_SINK="${CATCHALL_SINK:-catchall_sink}"
+GAME_SINK="${GAME_SINK:-game_sink}"
 DISCORD_DESC="${DISCORD_DESC:-Discord}"
 CATCHALL_DESC="${CATCHALL_DESC:-All Other Audio}"
+GAME_DESC="${GAME_DESC:-Game}"
 HW_SINK="${HW_SINK:-}"
 CHAT_MATCH="${CHAT_MATCH:-discord|webrtc}"
+GAME_MATCH="${GAME_MATCH-[.]exe([|]|$)|(^|[|])wine(64)?(-preloader)?([|]|$)|osu!|mcpelauncher}"
+GAME_EXTRA="${GAME_EXTRA:-}"
+GAME_STEAM="${GAME_STEAM:-1}"
+GAME_MINECRAFT="${GAME_MINECRAFT:-1}"
 INITIAL_VOLUME="${INITIAL_VOLUME:-50}"
 EVENT_DEBOUNCE="${EVENT_DEBOUNCE:-0.05}"
 RETRY_DELAY="${RETRY_DELAY:-1}"
@@ -18,6 +24,8 @@ LOCK_FILE="${LOCK_FILE:-${XDG_RUNTIME_DIR:-/tmp}/gamechat_mix.lock}"
 declare -A SINK_INDEX_BY_NAME=()
 declare -A OWNED_MODULE=()
 declare -A PENDING_VOLUME=()
+declare -A CLIENT_PID=()
+declare -A CLIENT_BINARY=()
 SUBSCRIBER_PID=""
 
 log() {
@@ -51,11 +59,29 @@ probe_chat_match() {
   [[ "" =~ $CHAT_MATCH ]]
 }
 
+probe_game_match() {
+  [[ "" =~ $GAME_MATCH ]]
+}
+
 validate_config() {
   local probe=0
   probe_chat_match 2>/dev/null || probe=$?
   if ((probe > 1)); then
     die "CHAT_MATCH is not a valid extended regular expression: '${CHAT_MATCH}'"
+  fi
+
+  if [[ -n $GAME_EXTRA ]]; then GAME_MATCH="${GAME_MATCH:+${GAME_MATCH}|}${GAME_EXTRA}"; fi
+  probe=0
+  probe_game_match 2>/dev/null || probe=$?
+  if ((probe > 1)); then
+    die "GAME_MATCH or GAME_EXTRA is not a valid extended regular expression: '${GAME_MATCH}'"
+  fi
+
+  if ! [[ $GAME_STEAM =~ ^[01]$ ]]; then
+    die "GAME_STEAM must be 0 or 1: '${GAME_STEAM}'"
+  fi
+  if ! [[ $GAME_MINECRAFT =~ ^[01]$ ]]; then
+    die "GAME_MINECRAFT must be 0 or 1: '${GAME_MINECRAFT}'"
   fi
 
   if ! [[ $INITIAL_VOLUME =~ ^0*(100|[1-9][0-9]?|0)$ ]]; then
@@ -77,6 +103,9 @@ validate_config() {
 
   if [[ $DISCORD_SINK == "$CATCHALL_SINK" ]]; then
     die "DISCORD_SINK and CATCHALL_SINK must differ: '${DISCORD_SINK}'"
+  fi
+  if [[ $GAME_SINK == "$DISCORD_SINK" || $GAME_SINK == "$CATCHALL_SINK" ]]; then
+    die "GAME_SINK must differ from DISCORD_SINK and CATCHALL_SINK: '${GAME_SINK}'"
   fi
 }
 
@@ -117,12 +146,13 @@ refresh_owned_modules() {
     [[ $id =~ ^[0-9]+$ ]] || continue
     OWNED_MODULE["$id"]=1
   done < <(pactl list short modules 2>/dev/null | awk -F'\t' \
-    -v chat="sink_name=${DISCORD_SINK}" -v rest="sink_name=${CATCHALL_SINK}" '
+    -v chat="sink_name=${DISCORD_SINK}" -v rest="sink_name=${CATCHALL_SINK}" \
+    -v game="sink_name=${GAME_SINK}" '
       $2 != "module-remap-sink" { next }
       {
         count = split($3, arg, /[ \t]+/)
         for (i = 1; i <= count; i++)
-          if (arg[i] == chat || arg[i] == rest) { print $1; next }
+          if (arg[i] == chat || arg[i] == rest || arg[i] == game) { print $1; next }
       }')
 }
 
@@ -167,14 +197,14 @@ resolve_hw_sink() {
   local default
   default=$(pactl get-default-sink 2>/dev/null || true)
   if [[ -n $default && $default != "$DISCORD_SINK" && $default != "$CATCHALL_SINK" &&
-    -n ${SINK_INDEX_BY_NAME[$default]:-} ]]; then
+    $default != "$GAME_SINK" && -n ${SINK_INDEX_BY_NAME[$default]:-} ]]; then
     printf '%s' "$default"
     return 0
   fi
 
   pactl list short sinks 2>/dev/null |
-    awk -F'\t' -v chat="$DISCORD_SINK" -v rest="$CATCHALL_SINK" '
-      $1 ~ /^[0-9]+$/ && $2 != "" && $2 != chat && $2 != rest { print $2; exit }'
+    awk -F'\t' -v chat="$DISCORD_SINK" -v rest="$CATCHALL_SINK" -v game="$GAME_SINK" '
+      $1 ~ /^[0-9]+$/ && $2 != "" && $2 != chat && $2 != rest && $2 != game { print $2; exit }'
 }
 
 ensure_remap_sink() {
@@ -226,11 +256,13 @@ sync_sinks() {
 
   ensure_remap_sink "$DISCORD_SINK" "$hw" "$DISCORD_DESC" || return 1
   ensure_remap_sink "$CATCHALL_SINK" "$hw" "$CATCHALL_DESC" || return 1
+  ensure_remap_sink "$GAME_SINK" "$hw" "$GAME_DESC" || return 1
 
   refresh_sinks
   refresh_owned_modules
 
-  if [[ -z ${SINK_INDEX_BY_NAME[$DISCORD_SINK]:-} || -z ${SINK_INDEX_BY_NAME[$CATCHALL_SINK]:-} ]]; then
+  if [[ -z ${SINK_INDEX_BY_NAME[$DISCORD_SINK]:-} || -z ${SINK_INDEX_BY_NAME[$CATCHALL_SINK]:-} ||
+    -z ${SINK_INDEX_BY_NAME[$GAME_SINK]:-} ]]; then
     log "remap sinks did not appear on master '${hw}'"
     return 1
   fi
@@ -246,43 +278,117 @@ list_sink_inputs() {
       }
       function emit() {
         if (id != "")
-          print id "\037" sink "\037" owner "\037" node "\037" app "\037" client "\037" binary
-        id = ""; sink = ""; owner = ""; node = ""; app = ""; client = ""; binary = ""
+          print id "\037" sink "\037" owner "\037" node "\037" app "\037" client "\037" binary "\037" pid "\037" client_id
+        id = ""; sink = ""; owner = ""; node = ""; app = ""; client = ""; binary = ""; pid = ""; client_id = ""
       }
       $1 == "Sink" && $2 == "Input" && $3 ~ /^#[0-9]+$/ { emit(); id = substr($3, 2); next }
       id == "" { next }
       $1 == "Owner" && $2 == "Module:" && owner == "" { owner = $3; next }
+      $1 == "Client:" && client_id == "" { client_id = $2; next }
       $1 == "Sink:" && sink == "" { sink = $2; next }
       $1 == "node.name" && node == "" { node = propval($0); next }
       $1 == "application.name" && app == "" { app = propval($0); next }
       $1 == "client.name" && client == "" { client = propval($0); next }
       $1 == "application.process.binary" && binary == "" { binary = propval($0); next }
+      $1 == "application.process.id" && pid == "" { pid = propval($0); next }
       END { emit() }'
+}
+
+# A program that talks to PipeWire directly names its process on its client, not
+# on the stream, so streams without one are looked up here.
+refresh_clients() {
+  CLIENT_PID=()
+  CLIENT_BINARY=()
+  local id pid binary
+  while IFS=$'\037' read -r id pid binary; do
+    [[ $id =~ ^[0-9]+$ ]] || continue
+    CLIENT_PID["$id"]=$pid
+    CLIENT_BINARY["$id"]=$binary
+  done < <(pactl list clients 2>/dev/null | awk '
+      function propval(line) {
+        sub(/^[^=]*=[ \t]*/, "", line)
+        gsub(/^"|"$/, "", line)
+        return line
+      }
+      function emit() {
+        if (id != "") print id "\037" (peer != "" ? peer : pid) "\037" binary
+        id = ""; peer = ""; pid = ""; binary = ""
+      }
+      $1 == "Client" && $2 ~ /^#[0-9]+$/ { emit(); id = substr($2, 2); next }
+      id == "" { next }
+      $1 == "pipewire.sec.pid" && peer == "" { peer = propval($0); next }
+      $1 == "application.process.id" && pid == "" { pid = propval($0); next }
+      $1 == "application.process.binary" && binary == "" { binary = propval($0); next }
+      END { emit() }')
 }
 
 is_chat_stream() {
   [[ ${1,,} =~ $CHAT_MATCH ]]
 }
 
+# Steam puts the game's id in the environment of everything it launches, native
+# or Proton. Nothing else of Steam's carries it, so the client and its web helper
+# stay on the catch-all sink.
+is_steam_game() {
+  local pid="${1:-}" entry
+  [[ $GAME_STEAM == 1 && $pid =~ ^[1-9][0-9]*$ ]] || return 1
+  while IFS= read -r -d '' entry; do
+    [[ $entry =~ ^Steam(GameId|AppId)=[1-9][0-9]*$ ]] && return 0
+  done 2>/dev/null <"/proc/${pid}/environ"
+  return 1
+}
+
+# Minecraft's Java edition shows up as plain "java", but every launcher puts the
+# game's files on the command line.
+is_minecraft() {
+  local pid="${1:-}" exe arg
+  [[ $GAME_MINECRAFT == 1 && $pid =~ ^[1-9][0-9]*$ ]] || return 1
+  exe=$(readlink "/proc/${pid}/exe" 2>/dev/null) || return 1
+  [[ ${exe##*/} == java* ]] || return 1
+  while IFS= read -r -d '' arg; do
+    [[ ${arg,,} == *minecraft* ]] && return 0
+  done 2>/dev/null <"/proc/${pid}/cmdline"
+  return 1
+}
+
+is_game_stream() {
+  [[ -n $GAME_MATCH && ${1,,} =~ $GAME_MATCH ]] ||
+    is_steam_game "${2:-}" || is_minecraft "${2:-}"
+}
+
 is_own_stream() {
   local owner="${1:-}" node="${2:-}"
   [[ -n $owner && -n ${OWNED_MODULE[$owner]:-} ]] && return 0
-  [[ $node == "output.${DISCORD_SINK}" || $node == "output.${CATCHALL_SINK}" ]]
+  [[ $node == "output.${DISCORD_SINK}" || $node == "output.${CATCHALL_SINK}" ||
+    $node == "output.${GAME_SINK}" ]]
 }
 
 route_once() {
   local chat_index="${SINK_INDEX_BY_NAME[$DISCORD_SINK]:-}"
   local rest_index="${SINK_INDEX_BY_NAME[$CATCHALL_SINK]:-}"
-  [[ -n $chat_index && -n $rest_index ]] || return 1
+  local game_index="${SINK_INDEX_BY_NAME[$GAME_SINK]:-}"
+  [[ -n $chat_index && -n $rest_index && -n $game_index ]] || return 1
 
-  local id sink owner node app client binary target target_index
-  while IFS=$'\037' read -r id sink owner node app client binary; do
+  local id sink owner node app client binary pid client_id label target target_index
+  local clients_known=0
+  while IFS=$'\037' read -r id sink owner node app client binary pid client_id; do
     [[ $id =~ ^[0-9]+$ && $sink =~ ^[0-9]+$ ]] || continue
     is_own_stream "$owner" "$node" && continue
 
-    if is_chat_stream "${app}|${client}|${binary}|${node}"; then
+    if [[ -z $pid && $client_id =~ ^[0-9]+$ ]]; then
+      if ((clients_known == 0)); then refresh_clients; fi
+      clients_known=1
+      pid=${CLIENT_PID[$client_id]:-}
+      binary=${binary:-${CLIENT_BINARY[$client_id]:-}}
+    fi
+
+    label="${app}|${client}|${binary}|${node}"
+    if is_chat_stream "$label"; then
       target=$DISCORD_SINK
       target_index=$chat_index
+    elif is_game_stream "$label" "$pid"; then
+      target=$GAME_SINK
+      target_index=$game_index
     else
       target=$CATCHALL_SINK
       target_index=$rest_index
